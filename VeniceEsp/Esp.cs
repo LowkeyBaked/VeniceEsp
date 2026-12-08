@@ -1,283 +1,248 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Security.Policy;
 using System.Windows.Forms;
+using static Native;
 
-sealed class Esp : Form
+namespace VeniceEsp
 {
-    readonly List<Ent> _snap = new();
-    readonly object _lock = new();
-    IntPtr _hwnd;
-    long _base;
-    int _pid;
-    bool _attached;
-    bool _busy;
-
-    const int WS_EX_LAYERED = 0x80000, WS_EX_TRANSPARENT = 0x20,
-              WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000;
-
-    protected override CreateParams CreateParams
+    internal sealed class Esp : Form
     {
-        get { var cp = base.CreateParams; cp.ExStyle |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE; return cp; }
-    }
+        public static Esp Instance;
 
-    public Esp()
-    {
-        FormBorderStyle = FormBorderStyle.None; TopMost = true; ShowInTaskbar = false;
-        StartPosition = FormStartPosition.Manual; BackColor = Color.Black; TransparencyKey = Color.Empty;
-        Bounds = Screen.PrimaryScreen.WorkingArea;
-        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
-    }
+        readonly Timer _timer = new() { Interval = 15 };
+        readonly Font _font = new("Segoe UI", 8f, FontStyle.Bold, GraphicsUnit.Point);
 
-    protected override void OnHandleCreated(EventArgs e)
-    {
-        base.OnHandleCreated(e);
-        var t = new System.Windows.Forms.Timer { Interval = 16 };
-        t.Tick += Tick;
-        t.Start();
-    }
+        IntPtr _screenDc, _memDc, _dib, _bits;
+        Bitmap _bmp;
+        Graphics _g;
+        int _w, _h, _ox, _oy;
 
-    void Tick(object s, EventArgs e)
-    {
-        if ((Native.GetAsyncKeyState(0x74) & 1) != 0) _ = RefreshAsync();
-
-        if (!_attached)
+        public Esp()
         {
-            if (!TryAttach()) { O.Status = "waiting for Roblox…"; Invalidate(); return; }
-            new Thread(Loop) { IsBackground = true }.Start();
-            _ = RefreshAsync();
+            Instance = this;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            _timer.Tick += (_, _) => Render();
         }
 
-        Track();
-        Invalidate();
-    }
+        protected override bool ShowWithoutActivation => true;
 
-    bool TryAttach()
-    {
-        var p = Process.GetProcessesByName("RobloxPlayerBeta").FirstOrDefault();
-        if (p == null) return false;
-        Mem.H = Native.OpenProcess(0x0410, false, p.Id);
-        if (Mem.H == IntPtr.Zero) { O.Status = "OpenProcess failed — run as admin"; return false; }
-        _pid = p.Id;
-        _base = p.MainModule.BaseAddress.ToInt64();
-        Native.EnumWindows((h, _) =>
+        protected override CreateParams CreateParams
         {
-            Native.GetWindowThreadProcessId(h, out var pid);
-            if (pid == _pid && Native.IsWindowVisible(h) && Native.GetWindowTextLength(h) > 0) { _hwnd = h; return false; }
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= Native.WS_EX_LAYERED | Native.WS_EX_TRANSPARENT
+                            | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE;
+                return cp;
+            }
+        }
+
+        public void StartRender()
+        {
+            Build();
+            Show();
+            if (_w > 0 && _h > 0)
+                Native.SetWindowPos(Handle, Native.HWND_TOPMOST, _ox, _oy, _w, _h, Native.SWP_NOACTIVATE);
+            _timer.Start();
+        }
+
+        public void StopRender()
+        {
+            _timer.Stop();
+            Hide();
+        }
+
+        void Build()
+        {
+            Release();
+
+            var vs = SystemInformation.VirtualScreen;
+            _w = vs.Width;
+            _h = vs.Height;
+            _ox = vs.Left;
+            _oy = vs.Top;
+            if (_w <= 0 || _h <= 0) return;
+
+            _screenDc = Native.GetDC(IntPtr.Zero);
+            _memDc = Native.CreateCompatibleDC(_screenDc);
+
+            var bmi = new Native.BITMAPINFO
+            {
+                bmiHeader = new Native.BITMAPINFOHEADER
+                {
+                    biSize = (uint)Marshal.SizeOf<Native.BITMAPINFOHEADER>(),
+                    biWidth = _w,
+                    biHeight = -_h,
+                    biPlanes = 1,
+                    biBitCount = 32,
+                    biCompression = 0
+                }
+            };
+
+            _dib = Native.CreateDIBSection(_memDc, ref bmi, 0, out _bits, IntPtr.Zero, 0);
+            if (_dib == IntPtr.Zero) return;
+
+            Native.SelectObject(_memDc, _dib);
+            _bmp = new Bitmap(_w, _h, _w * 4, PixelFormat.Format32bppPArgb, _bits);
+            _g = Graphics.FromImage(_bmp);
+            _g.SmoothingMode = SmoothingMode.AntiAlias;
+            _g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            _g.PixelOffsetMode = PixelOffsetMode.Half;
+        }
+
+        void Release()
+        {
+            _g?.Dispose(); _g = null;
+            _bmp?.Dispose(); _bmp = null;
+            if (_dib != IntPtr.Zero) { Native.DeleteObject(_dib); _dib = IntPtr.Zero; }
+            if (_memDc != IntPtr.Zero) { Native.DeleteDC(_memDc); _memDc = IntPtr.Zero; }
+            if (_screenDc != IntPtr.Zero) { Native.ReleaseDC(IntPtr.Zero, _screenDc); _screenDc = IntPtr.Zero; }
+        }
+
+        void Render()
+        {
+            if (!IsHandleCreated || _g == null) return;
+
+            var vs = SystemInformation.VirtualScreen;
+            if (vs.Width != _w || vs.Height != _h || vs.Left != _ox || vs.Top != _oy)
+            {
+                Build();
+                if (_w > 0 && _h > 0)
+                    Native.SetWindowPos(Handle, Native.HWND_TOPMOST, _ox, _oy, _w, _h, Native.SWP_NOACTIVATE);
+            }
+
+            if (_g == null) return;
+
+            _g.CompositingMode = CompositingMode.SourceCopy;
+            _g.Clear(Color.Transparent);
+            _g.CompositingMode = CompositingMode.SourceOver;
+
+            if (Engine.Attached && Engine.VmValid && Engine.Hwnd != IntPtr.Zero)
+                Draw();
+
+            _g.Flush(FlushIntention.Sync);
+            Push();
+        }
+
+        void Push()
+        {
+            var dst = new POINT { X = _ox, Y = _oy };
+            var size = new SIZE { cx = _w, cy = _h };
+            var src = new POINT();
+            var blend = new BLENDFUNCTION
+            {
+                BlendOp = 0,
+                BlendFlags = 0,
+                SourceConstantAlpha = 255,
+                AlphaFormat = Native.AC_SRC_ALPHA
+            };
+
+            Native.UpdateLayeredWindow(Handle, _screenDc, ref dst, ref size,
+                _memDc, ref src, 0, ref blend, Native.ULW_ALPHA);
+        }
+
+        void Draw()
+        {
+            int gw = Engine.ClientW, gh = Engine.ClientH;
+            if (gw <= 0 || gh <= 0) return;
+
+            float ox = Engine.OriginX - _ox;
+            float oy = Engine.OriginY - _oy;
+
+            var vm = new float[16];
+            var raw = new byte[64];
+            if (!Mem.Read(Engine.Base + Offsets.Get("vm"), raw)) return;
+            Buffer.BlockCopy(raw, 0, vm, 0, 64);
+
+            foreach (var e in Engine.Snapshot())
+            {
+                float hw = e.Size.X * 0.5f + 0.2f;
+                float top = e.Pos.Y + e.Size.Y * 0.5f + 1.5f;
+                float bot = e.Pos.Y - e.Size.Y * 0.5f;
+
+                Span<Vec3> corners = stackalloc Vec3[8]
+                {
+                    new(e.Pos.X - hw, top, e.Pos.Z - hw),
+                    new(e.Pos.X + hw, top, e.Pos.Z - hw),
+                    new(e.Pos.X - hw, top, e.Pos.Z + hw),
+                    new(e.Pos.X + hw, top, e.Pos.Z + hw),
+                    new(e.Pos.X - hw, bot, e.Pos.Z - hw),
+                    new(e.Pos.X + hw, bot, e.Pos.Z - hw),
+                    new(e.Pos.X - hw, bot, e.Pos.Z + hw),
+                    new(e.Pos.X + hw, bot, e.Pos.Z + hw),
+                };
+
+                float minX = float.MaxValue, minY = float.MaxValue;
+                float maxX = float.MinValue, maxY = float.MinValue;
+                bool any = false;
+
+                foreach (var c in corners)
+                {
+                    if (!W2S(c, vm, gw, gh, out float sx, out float sy)) continue;
+                    any = true;
+                    if (sx < minX) minX = sx;
+                    if (sx > maxX) maxX = sx;
+                    if (sy < minY) minY = sy;
+                    if (sy > maxY) maxY = sy;
+                }
+
+                if (!any || maxX - minX < 1f || maxY - minY < 1f) continue;
+
+                var rect = new RectangleF(minX + ox, minY + oy, maxX - minX, maxY - minY);
+                using var pen = new Pen(e.Team, 1.4f);
+
+                if (Config.DrawBox)
+                    _g.DrawRectangle(pen, rect.X, rect.Y, rect.Width, rect.Height);
+
+                if (Config.DrawHealth && e.MaxHealth > 0f)
+                {
+                    float frac = Math.Clamp(e.Health / e.MaxHealth, 0f, 1f);
+                    float bh = rect.Height * frac;
+                    using var trough = new SolidBrush(Color.FromArgb(160, 0, 0, 0));
+                    using var fill = new SolidBrush(frac > 0.5f ? Color.Lime : frac > 0.25f ? Color.Gold : Color.Red);
+                    _g.FillRectangle(trough, rect.X - 5f, rect.Y, 3f, rect.Height);
+                    _g.FillRectangle(fill, rect.X - 5f, rect.Y + rect.Height - bh, 3f, bh);
+                }
+
+                float ty = rect.Y - 15f;
+                if (ty < 2f) ty = rect.Y + 2f;
+
+                if (Config.DrawName)
+                    Shadow(e.Name, rect.X, ty, e.Team);
+
+                if (Config.DrawDistance)
+                    Shadow($"{e.Dist:0} studs", rect.X, ty + 12f, Color.White);
+            }
+        }
+
+        void Shadow(string text, float x, float y, Color c)
+        {
+            using var back = new SolidBrush(Color.FromArgb(200, 0, 0, 0));
+            using var fore = new SolidBrush(c);
+            _g.DrawString(text, _font, back, x + 1f, y + 1f);
+            _g.DrawString(text, _font, fore, x, y);
+        }
+
+        static bool W2S(Vec3 p, float[] vm, int w, int h, out float sx, out float sy)
+        {
+            sx = sy = 0f;
+            float cw = vm[3] * p.X + vm[7] * p.Y + vm[11] * p.Z + vm[15];
+            if (cw <= 0.01f) return false;
+
+            float cx = vm[0] * p.X + vm[4] * p.Y + vm[8] * p.Z + vm[12];
+            float cy = vm[1] * p.X + vm[5] * p.Y + vm[9] * p.Z + vm[13];
+
+            sx = (cx / cw * 0.5f + 0.5f) * w;
+            sy = (-cy / cw * 0.5f + 0.5f) * h;
             return true;
-        }, IntPtr.Zero);
-        if (_hwnd == IntPtr.Zero) return false;
-        _attached = true;
-        return true;
-    }
-
-    void Track()
-    {
-        if (_hwnd == IntPtr.Zero || !Native.GetClientRect(_hwnd, out var r)) return;
-        var pt = new Native.POINT();
-        Native.ClientToScreen(_hwnd, ref pt);
-        var nb = new Rectangle(pt.X, pt.Y, r.R - r.L, r.B - r.T);
-        if (Bounds != nb) Bounds = nb;
-    }
-
-    public async Task RefreshAsync()
-    {
-        if (_busy) return;
-        _busy = true;
-        try
-        {
-            O.Build = O.DetectBuild();
-            if (O.Build == null) { O.Status = "Roblox not installed"; return; }
-
-            if (O.LoadCache(O.Build, out var cached) && await TryApplyAsync(cached))
-                O.Status = "cache " + O.Build;
-
-            var (json, note) = await O.FetchAsync(O.Build);
-            if (json == null) { O.Status = "fetch: " + note; return; }
-
-            Dictionary<string, int> fresh;
-            try { fresh = O.Parse(json, out _); }
-            catch (Exception ex) { O.Status = "parse fail: " + ex.Message; return; }
-
-            if (await TryApplyAsync(fresh))
-            {
-                O.SaveCache(O.Build, json);
-                O.Status = $"live {O.Build} ({note})";
-            }
-            else O.Status = "new set failed canary, kept old";
-        }
-        finally { _busy = false; }
-    }
-
-    async Task<bool> TryApplyAsync(Dictionary<string, int> table)
-    {
-        var prev = O.Snapshot();
-        O.Install(table);
-        for (int i = 0; i < 3; i++)
-        {
-            if (Canary()) return true;
-            await Task.Delay(150);
-        }
-        if (prev != null) O.Install(prev);
-        return false;
-    }
-
-    bool Canary()
-    {
-        try
-        {
-            if (_base == 0 || !O.Ready) return false;
-            var dm = DataModel();
-            if (dm == 0) return false;
-            var ve = Mem.Read<long>(_base + O.Get("VisualEngine::Pointer"));
-            if (!Mem.Valid(ve)) return false;
-            var vm = Mem.ReadFloats(ve + O.Get("VisualEngine::ViewMatrix"), 16);
-            var dim = Mem.ReadFloats(ve + O.Get("VisualEngine::Dimensions"), 2);
-            if (vm == null || dim == null || dim[0] < 100) return false;
-            return MathF.Abs(vm[12]) + MathF.Abs(vm[13]) + MathF.Abs(vm[14]) > 1f;
-        }
-        catch { return false; }
-    }
-
-    long DataModel()
-    {
-        var fake = Mem.Read<long>(_base + O.Get("FakeDataModel::Pointer"));
-        if (!Mem.Valid(fake)) return 0;
-        var dm = Mem.Read<long>(fake + O.Get("FakeDataModel::RealDataModel"));
-        return Mem.Valid(dm) && Mem.ClassName(dm) == "DataModel" ? dm : 0;
-    }
-
-    static bool W2S(Vec3 w, float[] m, float vw, float vh, out float sx, out float sy)
-    {
-        float cx = w.X * m[0] + w.Y * m[4] + w.Z * m[8] + m[12];
-        float cy = w.X * m[1] + w.Y * m[5] + w.Z * m[9] + m[13];
-        float cw = w.X * m[3] + w.Y * m[7] + w.Z * m[11] + m[15];
-        sx = sy = 0;
-        if (cw < 0.1f) return false;
-        sx = vw * 0.5f * (1f + cx / cw);
-        sy = vh * 0.5f * (1f - cy / cw);
-        return true;
-    }
-
-    void Loop()
-    {
-        while (true)
-        {
-            Thread.Sleep(8);
-            if (!O.Ready) { Thread.Sleep(100); continue; }
-            var list = new List<Ent>();
-            try
-            {
-                var dm = DataModel();
-                if (dm == 0 || Mem.Read<byte>(dm + O.Get("DataModel::GameLoaded")) == 0) continue;
-
-                var ve = Mem.Read<long>(_base + O.Get("VisualEngine::Pointer"));
-                if (!Mem.Valid(ve)) continue;
-                var vm = Mem.ReadFloats(ve + O.Get("VisualEngine::ViewMatrix"), 16);
-                var dim = Mem.ReadFloats(ve + O.Get("VisualEngine::Dimensions"), 2);
-                if (vm == null || dim == null || dim[0] < 100) continue;
-                float vw = dim[0], vh = dim[1];
-
-                var ws = Mem.Read<long>(dm + O.Get("DataModel::Workspace"));
-                var players = Mem.FindChild(dm, "Players");
-                if (!Mem.Valid(ws) || players == 0) continue;
-
-                var local = Mem.Read<long>(players + O.Get("Player::LocalPlayer"));
-                var localModel = Mem.Valid(local) ? Mem.Read<long>(local + O.Get("Player::ModelInstance")) : 0;
-                Vec3 eye = default;
-                if (Mem.Valid(localModel))
-                {
-                    var lh = Mem.Read<long>(localModel + O.Get("Humanoid::HumanoidRootPart"));
-                    if (Mem.Valid(lh))
-                    {
-                        var lp = Mem.Read<long>(lh + O.Get("BasePart::Primitive"));
-                        if (Mem.Valid(lp)) eye = Mem.Read<Vec3>(lp + O.Get("Primitive::Position"));
-                    }
-                }
-
-                foreach (var raw in Mem.Children(players))
-                {
-                    var pl = Mem.Resolve(raw);
-                    if (pl == 0 || pl == local || Mem.ClassName(pl) != "Player") continue;
-
-                    var model = Mem.Read<long>(pl + O.Get("Player::ModelInstance"));
-                    if (!Mem.Valid(model)) continue;
-                    var hrp = Mem.Read<long>(model + O.Get("Humanoid::HumanoidRootPart"));
-                    if (!Mem.Valid(hrp)) continue;
-                    var prim = Mem.Read<long>(hrp + O.Get("BasePart::Primitive"));
-                    if (!Mem.Valid(prim) || Mem.Read<byte>(prim + O.Get("Primitive::Validate")) == 0) continue;
-
-                    var pos = Mem.Read<Vec3>(prim + O.Get("Primitive::Position"));
-                    var size = Mem.Read<Vec3>(prim + O.Get("Primitive::Size"));
-                    var hum = Mem.FindChild(model, "Humanoid");
-                    if (hum == 0) continue;
-                    float hp = Mem.Read<float>(hum + O.Get("Humanoid::Health"));
-                    if (hp <= 0 || float.IsNaN(hp)) continue;
-                    float maxHp = Math.Max(Mem.Read<float>(hum + O.Get("Humanoid::MaxHealth")), 1f);
-
-                    float half = size.Y * 0.5f;
-                    if (!W2S(new Vec3 { X = pos.X, Y = pos.Y + half + 1.5f, Z = pos.Z }, vm, vw, vh, out var hx, out var hy)) continue;
-                    if (!W2S(new Vec3 { X = pos.X, Y = pos.Y - half, Z = pos.Z }, vm, vw, vh, out var bx, out var by)) continue;
-                    int h = (int)(by - hy);
-                    if (h < 4 || h > 3000) continue;
-
-                    var c3 = Mem.Read<Vec3>(pl + O.Get("Player::TeamColor"));
-                    var col = Color.Lime;
-                    if (c3.X + c3.Y + c3.Z > 0)
-                        col = Color.FromArgb(255, (int)(c3.X * 255), (int)(c3.Y * 255), (int)(c3.Z * 255));
-
-                    list.Add(new Ent
-                    {
-                        X = (int)hx,
-                        Y = (int)hy,
-                        Top = (int)hy,
-                        Bottom = (int)by,
-                        W = Math.Max(h / 2, 2),
-                        Name = Mem.ReadStr(pl + O.Get("Instance::NameContainer")) ?? "?",
-                        Dist = (pos - eye).Length(),
-                        Hp = hp,
-                        MaxHp = maxHp,
-                        Team = col
-                    });
-                }
-            }
-            catch { }
-            lock (_lock) { _snap.Clear(); _snap.AddRange(list); }
-        }
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics;
-        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
-        using var pen = new Pen(Color.Lime, 1.5f);
-        using var white = new SolidBrush(Color.White);
-        using var cyan = new SolidBrush(Color.Cyan);
-        using var font = new Font("Consolas", 8f);
-
-        g.DrawString(O.Status, font, cyan, 10, 10);
-
-        lock (_lock)
-        {
-            foreach (var en in _snap)
-            {
-                pen.Color = en.Team;
-                g.DrawRectangle(pen, en.X - en.W / 2, en.Top, en.W, en.Bottom - en.Top);
-
-                float frac = Math.Clamp(en.Hp / en.MaxHp, 0f, 1f);
-                int bh = en.Bottom - en.Top;
-                g.FillRectangle(Brushes.Black, en.X - en.W / 2 - 5, en.Top, 3, bh);
-                g.FillRectangle(frac > 0.5f ? Brushes.Lime : frac > 0.25f ? Brushes.Orange : Brushes.Red,
-                    en.X - en.W / 2 - 5, en.Bottom - (int)(bh * frac), 3, (int)(bh * frac));
-
-                g.DrawString(en.Name, font, white, en.X - en.W / 2, en.Top - 13);
-                g.DrawString($"{en.Dist:0}m", font, white, en.X - en.W / 2, en.Bottom + 1);
-            }
         }
     }
 }

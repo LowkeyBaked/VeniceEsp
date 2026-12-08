@@ -1,125 +1,266 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading.Tasks;
 
-static class O
+namespace VeniceEsp
 {
-    static Dictionary<string, int> _t = new();
-    public static volatile bool Ready;
-    public static string Status = "idle";
-    public static string Build;
-
-    public static int Get(string k) => _t[k];
-    public static Dictionary<string, int> Snapshot() => Ready ? new(_t) : null;
-    public static void Install(Dictionary<string, int> t) { _t = t; Ready = true; }
-
-    static readonly string[] Required =
+    internal static class Offsets
     {
-        "FakeDataModel::Pointer", "FakeDataModel::RealDataModel",
-        "VisualEngine::Pointer", "VisualEngine::ViewMatrix", "VisualEngine::Dimensions",
-        "Instance::This", "Instance::NameContainer", "Instance::ChildrenStart", "Instance::ChildrenEnd",
-        "Instance::ClassDescriptor", "Instance::ClassName", "Misc::StringLength",
-        "DataModel::GameLoaded", "DataModel::Workspace",
-        "Player::LocalPlayer", "Player::ModelInstance", "Player::TeamColor",
-        "Humanoid::Health", "Humanoid::MaxHealth", "Humanoid::HumanoidRootPart",
-        "BasePart::Primitive", "Primitive::Position", "Primitive::Size", "Primitive::Validate"
-    };
+        const string PinnedBase = "https://offsets.imtheo.lol/v1/offsets/version-";
+        const string LatestUrl = "https://offsets.imtheo.lol/v1/offsets/latest";
 
-    public static Dictionary<string, int> Parse(string json, out string version)
-    {
-        version = null;
-        using var doc = JsonDocument.Parse(json);
-        var root = doc.RootElement;
-        if (root.TryGetProperty("error", out var err)) throw new Exception(err.GetString());
-        if (!root.TryGetProperty("Offsets", out var offs)) throw new Exception("no Offsets node");
-        version = root.GetProperty("Roblox Version").GetString();
+        static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(8) };
+        static readonly string CacheDir =
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VeniceEsp");
 
-        var flat = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var cls in offs.EnumerateObject())
-            foreach (var f in cls.Value.EnumerateObject())
-            {
-                long v = f.Value.ValueKind == JsonValueKind.Number
-                    ? f.Value.GetInt64()
-                    : Convert.ToInt64(f.Value.GetString(), 16);
-                if (v < 0 || v > 0x40000000) continue;
-                flat[$"{cls.Name}::{f.Name}"] = (int)v;
-            }
+        static string CachePath(string v) => Path.Combine(CacheDir, $"offsets-{v}.json");
 
-        var missing = Required.Where(k => !flat.ContainsKey(k)).ToArray();
-        if (missing.Length > 0) throw new Exception("missing: " + string.Join(", ", missing));
-        return flat;
-    }
+        public static volatile bool Ready;
+        public static volatile string Version;
 
-    public static string DetectBuild()
-    {
-        var proc = System.Diagnostics.Process.GetProcessesByName("RobloxPlayerBeta").FirstOrDefault();
-        if (proc != null)
+        static string _status = "No offsets loaded.";
+        public static event Action<string> StatusChanged;
+
+        public static string StatusText
+        {
+            get => _status;
+            set { _status = value; StatusChanged?.Invoke(value); }
+        }
+
+        static volatile Dictionary<string, long> _t;
+
+        static readonly (string Key, string Name)[] Required =
+        {
+            ("veThis", "VisualEngine::This"),
+            ("dmThis", "DataModel::This"),
+            ("vm", "ViewMatrix"),
+            ("dataModel", "DataModel"),
+            ("children", "Instance::Children"),
+            ("name", "Instance::Name"),
+            ("className", "Instance::ClassName"),
+            ("primitive", "BasePart::Primitive"),
+            ("position", "Primitive::Position"),
+            ("size", "Primitive::Size"),
+            ("health", "Humanoid::Health"),
+            ("maxHealth", "Humanoid::MaxHealth"),
+            ("teamColor", "Team::TeamColor"),
+            ("displayName", "Player::DisplayName"),
+            ("team", "Player::Team"),
+            ("humanoid", "Humanoid"),
+            ("character", "Player::Character"),
+            ("humanoidRootPart", "HumanoidRootPart"),
+            ("localPlayer", "LocalPlayer"),
+            ("workspace", "Workspace"),
+            ("players", "Players"),
+            ("instanceThis", "Instance::This"),
+            ("stringLength", "Misc::StringLength"),
+            ("camera", "VisualEngine::Camera"),
+        };
+
+        static readonly (string Key, string Name)[] Optional =
+        {
+            ("cameraCframe", "Camera::CFrame"),
+            ("cameraPos", "Camera::Position"),
+            ("currentCamera", "Workspace::CurrentCamera"),
+        };
+
+        public static long Get(string k) => _t[k];
+        public static bool Has(string k) => _t.ContainsKey(k);
+
+        public static long StringLength
+        {
+            get { _t.TryGetValue("stringLength", out long v); return v; }
+        }
+
+        public static string DetectBuild()
+        {
             try
             {
-                var d = Path.GetFileName(Path.GetDirectoryName(proc.MainModule.FileName));
-                if (d?.StartsWith("version-") == true) return d;
+                var procs = System.Diagnostics.Process.GetProcessesByName("RobloxPlayerBeta");
+                if (procs.Length > 0)
+                {
+                    var dir = Path.GetDirectoryName(procs[0].MainModule?.FileName ?? "");
+                    if (dir != null)
+                    {
+                        var leaf = Path.GetFileName(dir);
+                        if (leaf.StartsWith("version-")) return leaf;
+                    }
+                }
             }
             catch { }
 
-        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Roblox", "Versions");
-        if (!Directory.Exists(root)) return null;
-        return Directory.GetDirectories(root, "version-*")
-            .Where(d => File.Exists(Path.Combine(d, "RobloxPlayerBeta.exe")))
-            .OrderByDescending(File.GetLastWriteTimeUtc)
-            .Select(Path.GetFileName)
-            .FirstOrDefault();
-    }
+            try
+            {
+                var root = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Roblox", "Versions");
+                if (Directory.Exists(root))
+                {
+                    var dirs = Directory.GetDirectories(root);
+                    Array.Sort(dirs);
+                    for (int i = dirs.Length - 1; i >= 0; i--)
+                    {
+                        var leaf = Path.GetFileName(dirs[i]);
+                        if (leaf.StartsWith("version-")) return leaf;
+                    }
+                }
+            }
+            catch { }
 
-    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(6) };
+            return null;
+        }
 
-    static string CacheDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VeniceEsp");
-
-    public static void SaveCache(string build, string json)
-    {
-        try { Directory.CreateDirectory(CacheDir); File.WriteAllText(Path.Combine(CacheDir, build + ".json"), json); } catch { }
-    }
-
-    public static bool LoadCache(string build, out Dictionary<string, int> table)
-    {
-        table = null;
-        try
+        public static bool TryStartup()
         {
-            var p = Path.Combine(CacheDir, build + ".json");
-            if (!File.Exists(p)) return false;
-            table = Parse(File.ReadAllText(p), out _);
+            var build = DetectBuild();
+            if (build == null) return false;
+
+            var cached = LoadCache(build);
+            if (cached == null) return false;
+
+            Install(cached);
+            StatusText = $"Cached offsets {Version}";
             return true;
         }
-        catch { return false; }
-    }
 
-    static async Task<string> TryGet(string url)
-    {
-        try
+        public static void Install(Dictionary<string, long> t)
         {
-            using var r = await Http.GetAsync(url).ConfigureAwait(false);
-            if (!r.IsSuccessStatusCode) return null;
-            var s = await r.Content.ReadAsStringAsync().ConfigureAwait(false);
-            return s.Length > 4_000_000 ? null : s;
+            _t = t;
+            Ready = t != null;
         }
-        catch { return null; }
-    }
 
-    public static async Task<(string json, string note)> FetchAsync(string build)
-    {
-        var pinned = await TryGet($"https://offsets.imtheo.lol/{build}/offsets.json").ConfigureAwait(false);
-        if (pinned != null && !pinned.Contains("\"error\"")) return (pinned, "pinned");
+        public static Dictionary<string, long> Snapshot() => Ready ? _t : null;
 
-        var latest = await TryGet("https://offsets.imtheo.lol/offsets.json").ConfigureAwait(false);
-        if (latest == null) return (null, "network failed");
-        try
+        static Dictionary<string, long> Parse(string json)
         {
-            Parse(latest, out var ver);
-            return (latest, ver == build ? "latest=match" : $"latest is {ver}, build is {build}");
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var t = new Dictionary<string, long>(StringComparer.Ordinal);
+
+            string version = root.TryGetProperty("Roblox Version", out var vEl) ? vEl.GetString() : null;
+            if (!root.TryGetProperty("Offsets", out var offs))
+                throw new InvalidDataException("no Offsets node");
+
+            foreach (var (key, name) in Required)
+                t[key] = ReadHex(offs, name);
+
+            foreach (var (key, name) in Optional)
+            {
+                if (offs.TryGetProperty(name, out var o) && o.ValueKind == JsonValueKind.String)
+                {
+                    long v = Convert.ToInt64(o.GetString(), 16);
+                    if (v > 0 && v <= 0x40000000) t[key] = v;
+                }
+            }
+
+            Version = version;
+            return t;
         }
-        catch (Exception ex) { return (null, "parse fail: " + ex.Message); }
+
+        static long ReadHex(JsonElement offs, string name)
+        {
+            if (!offs.TryGetProperty(name, out var el) || el.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException($"missing offset {name}");
+            long v = Convert.ToInt64(el.GetString(), 16);
+            if (v < 0 || v > 0x40000000) throw new InvalidDataException($"bad offset {name}");
+            return v;
+        }
+
+        public static void SaveCache(string version, string json)
+        {
+            try
+            {
+                Directory.CreateDirectory(CacheDir);
+                File.WriteAllText(CachePath(version), json);
+            }
+            catch { }
+        }
+
+        public static Dictionary<string, long> LoadCache(string version)
+        {
+            try
+            {
+                var p = CachePath(version);
+                return File.Exists(p) ? Parse(File.ReadAllText(p)) : null;
+            }
+            catch { return null; }
+        }
+
+        public static string CachedVersionFor(string build)
+        {
+            try { return File.Exists(CachePath(build)) ? build : null; }
+            catch { return null; }
+        }
+
+        public static void LoadCacheInto(string build)
+        {
+            var t = LoadCache(build);
+            if (t != null) Install(t);
+        }
+
+        public static bool Canary(IntPtr baseAddr, IntPtr ve)
+        {
+
+        public static bool Canary(IntPtr baseAddr, IntPtr ve)
+        {
+            if (baseAddr == IntPtr.Zero || ve == IntPtr.Zero || !Ready) return false;
+            try
+            {
+                var vm = new float[16];
+                var raw = new byte[64];
+                if (!Mem.Read(baseAddr + Get("vm"), raw)) return false;
+                Buffer.BlockCopy(raw, 0, vm, 0, 64);
+                if (MathF.Abs(vm[12]) + MathF.Abs(vm[13]) + MathF.Abs(vm[14]) < 1f) return false;
+
+                var prim = Mem.ReadPtr(ve);
+                if (prim == IntPtr.Zero) return false;
+                var dim = new float[3];
+                var db = new byte[12];
+                if (!Mem.Read(prim + Get("size"), db)) return false;
+                Buffer.BlockCopy(db, 0, dim, 0, 12);
+                if (dim[0] < 100f) return false;
+            }
+            catch { return false; }
+            return true;
+        }
+
+        public static async Task FetchAsync()
+        {
+            var build = DetectBuild();
+            string url = build != null ? PinnedBase + build : LatestUrl;
+
+            try
+            {
+                var json = await Http.GetStringAsync(url).ConfigureAwait(false);
+                var t = Parse(json);
+                SaveCache(Version ?? build ?? "latest", json);
+                Install(t);
+                StatusText = $"Offsets {Version} ({t.Count} keys)"
+                             + (build == null ? " [latest, unpinned]" : "");
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"Fetch failed: {ex.Message}";
+            }
+        }
+
+        public static async Task RefreshAsync(IntPtr baseAddr)
+        {
+            await FetchAsync().ConfigureAwait(false);
+            if (!Ready) return;
+
+            IntPtr ve = baseAddr == IntPtr.Zero ? IntPtr.Zero : Mem.ReadPtr(baseAddr + Get("veThis"));
+            var t = Snapshot();
+            if (t == null || Canary(baseAddr, ve)) return;
+
+            var prev = t;
+            Install(null);
+            StatusText = "Canary rejected fresh offsets; reverting.";
+            await Task.Delay(50).ConfigureAwait(false);
+            Install(prev);
+            StatusText = $"Reverted to previous offsets {Version}";
+        }
     }
 }
